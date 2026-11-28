@@ -9,8 +9,9 @@
 // per (d, diagonal) — the furthest old line reached after the snake — in a
 // flat history, then walks that history backwards to rebuild the same
 // script. Lines are interned to small integers first, so the hot loop
-// compares ints, not strings. No input is cached between cases: run() is
-// pure per call.
+// compares ints, not strings, and no line string is ever concatenated:
+// a line is its split part plus whether it ends in "\n". No input is
+// cached between cases: run() is pure per call.
 
 const FORMAT = 'makefun-diff/1';
 const CONTEXT = 3;
@@ -18,39 +19,53 @@ const KEEP = 0;
 const DELETE = 1;
 const INSERT = 2;
 
-/** A text's lines, each with its "\n" (the last one without, when the text does not end in one). */
-function tokenize(text) {
+/**
+ * A text's split parts: lines 0..last-1 each end in "\n"; the part at last
+ * is a final line only when it is not empty, and it ends without "\n".
+ */
+function splitLines(text) {
   const parts = text.split('\n');
-  const lines = [];
-  const last = parts.length - 1;
-  for (let i = 0; i < last; i++) lines.push(parts[i] + '\n');
-  if (parts[last] !== '') lines.push(parts[last]);
-  return lines;
+  return { parts, last: parts.length - 1 };
 }
 
-/** Both line arrays interned to integer ids through one shared map. */
-function intern(aLines, bLines) {
-  const map = new Map();
-  const a = new Int32Array(aLines.length);
-  const b = new Int32Array(bLines.length);
+/** The number of lines a split text holds. */
+function lineCount(s) {
+  return s.last + (s.parts[s.last] !== '' ? 1 : 0);
+}
+
+/**
+ * Both split texts interned to integer ids. A line with "\n" and the same
+ * characters without it are different lines, so two maps are kept: one for
+ * parts that end in "\n", one for the final part that does not.
+ */
+function intern(a, b) {
+  const withNl = new Map();
+  const withoutNl = new Map();
   let next = 0;
-  for (let i = 0; i < aLines.length; i++) {
-    let id = map.get(aLines[i]);
-    if (id === undefined) {
-      id = next++;
-      map.set(aLines[i], id);
+  const ids = (s) => {
+    const n = lineCount(s);
+    const out = new Int32Array(n);
+    for (let i = 0; i < s.last; i++) {
+      const part = s.parts[i];
+      let id = withNl.get(part);
+      if (id === undefined) {
+        id = next++;
+        withNl.set(part, id);
+      }
+      out[i] = id;
     }
-    a[i] = id;
-  }
-  for (let i = 0; i < bLines.length; i++) {
-    let id = map.get(bLines[i]);
-    if (id === undefined) {
-      id = next++;
-      map.set(bLines[i], id);
+    if (s.parts[s.last] !== '') {
+      const part = s.parts[s.last];
+      let id = withoutNl.get(part);
+      if (id === undefined) {
+        id = next++;
+        withoutNl.set(part, id);
+      }
+      out[s.last] = id;
     }
-    b[i] = id;
-  }
-  return { a, b };
+    return out;
+  };
+  return { a: ids(a), b: ids(b) };
 }
 
 /**
@@ -94,24 +109,17 @@ function editRuns(a, b) {
     ensure(d);
     const rowBase = d * d;
     const prevBase = (d - 1) * (d - 1);
-    // Running indices into the previous row: k = -d reads the insertion
-    // candidate at prevBase, the deletion candidate one step before it
-    // (out of range on the first step, in range after); both advance by 2
-    // as k advances by 2. The write index advances by 2 the same way.
-    let ri = prevBase - 2;
-    let ai = prevBase;
-    let wi = rowBase;
-    for (let k = -d; k <= d; k += 2, ri += 2, ai += 2, wi += 2) {
-      const rmV = k > -d ? hist[ri] : 0;
-      const adV = k < d ? hist[ai] : 0;
+    // One cell: the furthest x after the edit and the snake, or 0 when the
+    // diagonal holds no path. The loop is split in three so the middle
+    // cells — the overwhelming majority — take no bounds branches: the
+    // first diagonal reads only the insertion candidate, the last only
+    // the deletion candidate.
+    const cell = (k, rmV, adV) => {
       const rm = rmV - 2;
       const ad = adV - 2;
       const canRm = rmV !== 0 && rm + 1 < N;
       const canAd = adV !== 0 && ad - k < M;
-      if (!canRm && !canAd) {
-        hist[wi] = 0;
-        continue;
-      }
+      if (!canRm && !canAd) return 0;
       // The reference's tie-break: the deletion when both reach one point.
       const byDel = canRm ? rm + 1 : -2;
       const byIns = canAd ? ad : -2;
@@ -121,13 +129,29 @@ function editRuns(a, b) {
         nx++;
         ny++;
       }
-      hist[wi] = nx + 2;
       if (nx + 1 >= N && ny + 1 >= M) {
         D = d;
         kEnd = k;
-        break;
       }
+      return nx + 2;
+    };
+    // k = -d: only the insertion candidate (from diagonal 0 of row d-1).
+    hist[rowBase] = cell(-d, 0, hist[prevBase]);
+    if (D >= 0) break;
+    // Middle diagonals: both candidates in range.
+    let ri = prevBase - 2;
+    let ai = prevBase;
+    let wi = rowBase;
+    for (let k = -d + 2; k <= d - 2; k += 2) {
+      ri += 2;
+      ai += 2;
+      wi += 2;
+      hist[wi] = cell(k, hist[ri], hist[ai]);
+      if (D >= 0) break;
     }
+    if (D >= 0) break;
+    // k = d: only the deletion candidate (from diagonal d-1 of row d-1).
+    hist[rowBase + 2 * d] = cell(d, hist[prevBase + 2 * (d - 1)], 0);
     if (D >= 0) break;
   }
   if (D < 0) throw new Error('makefun-diff: the search ended without reaching both ends');
@@ -167,11 +191,11 @@ function editRuns(a, b) {
   return runs;
 }
 
-/** A patch line's pieces onto the output array: its op, the line, and "%" on a line of its own when the line had no newline (join() assembles them). */
-function pushLine(out, op, line) {
+/** A patch line's pieces onto the output array: its op, the line's part, and "\n" (or "\n%\n" when the line had no newline). join() assembles them. */
+function pushLine(out, op, split, i) {
   out.push(op);
-  out.push(line);
-  if (!line.endsWith('\n')) out.push('\n%\n');
+  out.push(split.parts[i]);
+  out.push(i < split.last ? '\n' : '\n%\n');
 }
 
 /** makefun-diff 1.0.0's answer for one case's input. */
@@ -179,9 +203,9 @@ export function run(input) {
   if (input === null || typeof input !== 'object' || typeof input.old !== 'string' || typeof input.new !== 'string') {
     throw new TypeError('makefun-diff: the input is { old, new }, two strings');
   }
-  const aLines = tokenize(input.old);
-  const bLines = tokenize(input.new);
-  const { a, b } = intern(aLines, bLines);
+  const aSplit = splitLines(input.old);
+  const bSplit = splitLines(input.new);
+  const { a, b } = intern(aSplit, bSplit);
   const n = a.length;
   const m = b.length;
   // The common prefix, then the common suffix of what is left.
@@ -242,12 +266,12 @@ export function run(input) {
     out.push(`@ ${oldStart + 1} ${oldEnd - oldStart} ${newStart + 1} ${newEnd - newStart}\n`);
     let at = oldStart;
     for (const c of h) {
-      for (; at < c.o; at++) pushLine(out, '=', aLines[at]);
-      for (let i = 0; i < c.dels; i++) pushLine(out, '-', aLines[c.o + i]);
-      for (let i = 0; i < c.ins; i++) pushLine(out, '+', bLines[c.p + i]);
+      for (; at < c.o; at++) pushLine(out, '=', aSplit, at);
+      for (let i = 0; i < c.dels; i++) pushLine(out, '-', aSplit, c.o + i);
+      for (let i = 0; i < c.ins; i++) pushLine(out, '+', bSplit, c.p + i);
       at = c.o + c.dels;
     }
-    for (; at < oldEnd; at++) pushLine(out, '=', aLines[at]);
+    for (; at < oldEnd; at++) pushLine(out, '=', aSplit, at);
   }
   return out.join('');
 }
